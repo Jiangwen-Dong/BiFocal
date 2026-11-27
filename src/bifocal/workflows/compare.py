@@ -3,11 +3,10 @@
 
 Reads `question-ledger.jsonl` and `eval-only.jsonl` from a baseline run directory and a
 candidate run directory, pairs the same question and rollout in both, and writes the paired
-accuracy difference with a percentile bootstrap interval that resamples videos. A pair
-counts only when both rows are clean and no earlier question of the same video and rollout
-was unclean in either arm. Every pair left out is counted by reason. Wrong answers,
-abstentions and protocol failures score zero. Gold answers are read only from
-`eval-only.jsonl`.
+clean-prefix accuracy difference with a percentile bootstrap interval that resamples videos.
+A pair counts only when both rows are clean and all earlier questions of the same video
+and rollout can also be paired cleanly. Every pair left out is counted by reason. Gold
+answers are read only from `eval-only.jsonl`.
 """
 
 from __future__ import annotations
@@ -22,8 +21,6 @@ SCHEMA = "paired-compare-v1"
 
 
 def _rows(path):
-    if not os.path.exists(path):
-        return []
     with open(path, encoding="utf-8") as handle:
         return [json.loads(line) for line in handle if line.strip()]
 
@@ -41,25 +38,31 @@ def load_arm(run_dir):
         arm[key] = {
             "question_number": int(row["question_number"]),
             "correct": bool(evaluation.get("correct")),
-            "clean": (bool(row.get("clean")) and bool(evaluation)
+            "clean": (bool(row.get("clean")) and bool(evaluation.get("gold"))
                       and row.get("disposition", "kept") != "rolled_back"),
             "calls": cost.get("calls_total"),
             "frames": cost.get("frames_selected"),
         }
+    if not arm:
+        raise ValueError("question ledger is empty: %s" % run_dir)
     return arm
 
 
 def pair_arms(baseline, candidate):
     """Classify every pair as primary, unclean, cascade or missing_pair."""
     first_bad = {}
-    for arm in (baseline, candidate):
-        for (video, _question, rollout), row in arm.items():
-            if not row["clean"]:
-                slot = (video, rollout)
-                first_bad[slot] = min(first_bad.get(slot, 10 ** 9),
-                                      row["question_number"])
+    keys = set(baseline) | set(candidate)
+    for key in keys:
+        video, _question, rollout = key
+        left, right = baseline.get(key), candidate.get(key)
+        if left and right and left["question_number"] != right["question_number"]:
+            raise ValueError("question order differs between arms: %s" % (key,))
+        if not (left and right and left["clean"] and right["clean"]):
+            slot = (video, rollout)
+            number = (left or right)["question_number"]
+            first_bad[slot] = min(first_bad.get(slot, number), number)
     pairs = []
-    for key in sorted(set(baseline) | set(candidate), key=str):
+    for key in sorted(keys, key=str):
         video, _question, rollout = key
         left, right = baseline.get(key), candidate.get(key)
         if left is None or right is None:
@@ -123,12 +126,13 @@ def compare(baseline_dir, candidate_dir, iterations=10000, seed=0):
         return round(sum(values) / len(values), 4) if values else None
 
     result = bootstrap(totals, iterations, seed)
+    count = result["pairs"]
     result.update({
         "schema": SCHEMA,
-        "baseline_accuracy": round(sum(v[2] for v in totals.values())
-                                   / max(1, result["pairs"]), 4),
-        "candidate_accuracy": round(sum(v[3] for v in totals.values())
-                                    / max(1, result["pairs"]), 4),
+        "baseline_accuracy": round(sum(v[2] for v in totals.values()) / count, 4)
+        if count else None,
+        "candidate_accuracy": round(sum(v[3] for v in totals.values()) / count, 4)
+        if count else None,
         "baseline_calls": mean("left", "calls"),
         "candidate_calls": mean("right", "calls"),
         "baseline_frames": mean("left", "frames"),

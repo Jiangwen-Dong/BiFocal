@@ -346,6 +346,8 @@ def make_ask(client, calls, item, budget, calls_path, max_new_tokens=MAX_NEW_TOK
         calls.append(call)
         with open(calls_path, "a") as handle:
             handle.write(json.dumps(call) + "\n")
+        if token_cap and state["tokens"] > token_cap:
+            raise StopRun("capped", "the reply exceeded the %d-token budget" % token_cap)
         if (not scripted_turn and getattr(client, "backend", "") == "vllm-role"
                 and cut and not reader_retry_cut):
             raise StopRun(

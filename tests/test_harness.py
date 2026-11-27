@@ -73,6 +73,20 @@ class HarnessTests(unittest.TestCase):
                 ask("prompt", role="turn")
         self.assertEqual(stop.exception.kind, "capped")
 
+    def test_reply_that_crosses_the_token_budget_is_logged_and_stopped(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "calls.jsonl")
+            ask = R.make_ask(ScriptedClient(), calls,
+                             {"video": "v", "uid": "u", "question": "q"},
+                             {"calls": 10, "minutes": 1, "tokens": 12}, path)
+            with self.assertRaises(R.StopRun) as stop:
+                ask("prompt", role="turn")
+            self.assertEqual(stop.exception.kind, "capped")
+            with open(path, encoding="utf-8") as handle:
+                row = json.loads(handle.readline())
+            self.assertEqual(row["prompt_tokens"] + row["completion_tokens"], 13)
+
 
 if __name__ == "__main__":
     unittest.main()

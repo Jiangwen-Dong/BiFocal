@@ -17,17 +17,19 @@ from unittest import mock
 
 from bifocal.rl import campaign
 from bifocal.serving import lanes
+from bifocal.serving import vllm
+from bifocal.workflows import selection
 
 TASKS = ("1_plotQA", "2_needle", "3_ego", "4_count", "5_order",
          "6_anomaly_reco", "7_topic_reasoning")
 VIDEOS = 900
 
 
-def write_mlvu(data_root):
+def write_mlvu(data_root, videos=VIDEOS):
     base = Path(data_root) / "mlvu" / "MLVU"
     (base / "json").mkdir(parents=True)
     rows = {task: [] for task in TASKS}
-    for index in range(VIDEOS):
+    for index in range(videos):
         name = "video%d.mp4" % index
         folder = base / "video" / TASKS[index % len(TASKS)]
         folder.mkdir(parents=True, exist_ok=True)
@@ -50,6 +52,7 @@ class FakeRunner:
     def __init__(self):
         self.commands = []
         self.counter = 0
+        self.validation_items = []
 
     def adapter(self, directory):
         self.counter += 1
@@ -64,8 +67,11 @@ class FakeRunner:
         if module == "bifocal.rl.collect_sequence":
             out = value(command, "--out")
             os.makedirs(out)
-            Path(out, "RUN.json").write_text(
-                json.dumps({"admitted_sequences": 300}))
+            if value(command, "--mode") == "evaluate":
+                self.write_validation(out)
+            else:
+                Path(out, "RUN.json").write_text(
+                    json.dumps({"admitted_sequences": 300}))
         elif module == "bifocal.workflows.prepare":
             Path(value(command, "--out")).write_text(
                 json.dumps({"training": {"world_size": 1}}))
@@ -86,16 +92,87 @@ class FakeRunner:
         return {"command": command, "returncode": 0, "log": log_path,
                 "elapsed_seconds": 0.0}
 
+    def write_validation(self, out):
+        correct = not out.endswith("round-1/validation_candidate")
+        record = {"mode": "evaluate", "evaluation_split": "dev", "ledger_clean": True,
+                  "manifest_sha256": "manifest", "model_sha256": "model", "budget": {},
+                  "rollout_seeds": [1], "temperature": 0, "off_menu_probability": 0,
+                  "ledger": {"prompt_revision": "revision"}, "memory_protocol": {}}
+        Path(out, "RUN.json").write_text(json.dumps(record))
+        with (Path(out, "question-ledger.jsonl").open("w") as ledger,
+              Path(out, "eval-only.jsonl").open("w") as labels):
+            for item in self.validation_items:
+                uid = item["uid"]
+                ledger.write(json.dumps({"video_id": item["video"], "question_id": uid,
+                                         "rollout_index": 0, "row_id": uid,
+                                         "terminal_type": "correct" if correct else "wrong"}) + "\n")
+                labels.write(json.dumps({"row_id": uid, "gold": item["answer"],
+                                         "correct": correct}) + "\n")
+
 
 class CampaignWiringTests(unittest.TestCase):
+    def test_checkpoint_gate_scores_protocol_failure_and_checks_full_coverage(self):
+        items = [{"video": "v", "uid": "q", "answer": "B"}]
+        run = {"mode": "evaluate", "evaluation_split": "dev", "ledger_clean": True,
+               "manifest_sha256": "manifest", "model_sha256": "model",
+               "budget": {}, "rollout_seeds": [1], "temperature": 0,
+               "off_menu_probability": 0, "memory_protocol": {},
+               "ledger": {"prompt_revision": "revision"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            parent, candidate = Path(tmp) / "parent", Path(tmp) / "candidate"
+            for directory, kind in ((parent, "correct"), (candidate, "protocol_failure")):
+                directory.mkdir()
+                (directory / "RUN.json").write_text(json.dumps(run))
+                (directory / "question-ledger.jsonl").write_text(json.dumps({
+                    "video_id": "v", "question_id": "q", "rollout_index": 0,
+                    "terminal_type": kind, "row_id": "r",
+                }) + "\n")
+                (directory / "eval-only.jsonl").write_text(json.dumps({
+                    "row_id": "r", "gold": "B", "correct": kind == "correct",
+                }) + "\n")
+            result = selection.decide(parent, candidate, items, 0.02, seed=0)
+            self.assertEqual(result["candidate_accuracy"], 0)
+            self.assertEqual(result["disposition"], "rolled_back")
+            result = selection.decide(parent, parent, items, 0.02, seed=0)
+            self.assertEqual(result["disposition"], "accepted")
+            (candidate / "question-ledger.jsonl").write_text("")
+            with self.assertRaisesRegex(ValueError, "cover the frozen"):
+                selection.decide(parent, candidate, items, 0.02, seed=0)
+
+    def test_rollout_routes_the_frozen_reader_adapter_to_vllm(self):
+        config = lanes.load_config(Path(campaign.DEFAULT_ROOT) / "configs/role-lanes.json")
+        transport = mock.Mock(return_value={"choices": [{
+            "message": {"content": "reply"}, "finish_reason": "stop"}]})
+        remote = vllm.RoleClient({
+            "role_config": config, "profile": "single",
+            "lanes": {"shared": config["lanes"]["shared"]},
+            "adapters": {"reader": {"name": "bifocal-reader", "path": "/reader"}},
+        }, transport=transport)
+        local = mock.Mock()
+        adapters = {"turn": "o", "loopread": "reader"}
+        client = vllm.RolloutClient(local, remote, train_reader=False)
+        client.use_adapter_role("loopread-1", adapters)
+        client.chat("prompt", role="loopread-1", request_id="read")
+        self.assertEqual(transport.call_args.args[1]["model"], "bifocal-reader")
+        self.assertEqual(client.last_metadata["adapter_name"], "reader")
+        client.use_adapter_role("review-1", adapters)
+        client.chat("prompt", role="review-1", request_id="review")
+        self.assertEqual(transport.call_args.args[1]["model"], "qwen3-vl-8b")
+        client.chat("prompt", role="turn")
+        local.chat.assert_called_once_with("prompt", (), role="turn")
+        client = vllm.RolloutClient(local, remote, train_reader=True)
+        client.chat("prompt", role="loopread-1")
+        self.assertEqual(transport.call_count, 2)
+
     def test_execute_chains_phases_rounds_and_resumes(self):
-        from bifocal.workflows.manifest import main as prepare
+        from bifocal.memory.artifacts import canonical_sha256
+        from bifocal.workflows import manifest, mlvu
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            write_mlvu(tmp / "benchmarks")
+            write_mlvu(tmp / "benchmarks", videos=VIDEOS + 1)
             plan = tmp / "plan"
             with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(prepare([
+                self.assertEqual(manifest.main([
                     "--data", str(tmp / "benchmarks"),
                     "--out-dir", str(plan)]), 0)
             model = tmp / "model"
@@ -168,6 +245,59 @@ class CampaignWiringTests(unittest.TestCase):
                 self.assertEqual(campaign.main(argv + ["--execute"]), 2)
                 self.assertEqual(
                     campaign.main(argv + ["--execute", "--resume"]), 0)
+                self.assertEqual(len(commands), before)
+
+                # The selection campaign starts round two from the parent
+                # when round one's candidate regresses on the held-out video.
+                rounds = [json.loads((plan / ("manifest-round-%d.json" % index)).read_text())
+                          for index in (1, 2, 3)]
+                training_videos = {item["video"] for round_ in rounds
+                                   for item in round_["train_states"]}
+                all_items, _ = mlvu.load_all_mcq_items(str(tmp / "benchmarks"))
+                held_out = [item for item in all_items if item["video"] not in training_videos]
+                states, sequence = manifest._states_for_video(held_out[0]["video"], held_out)
+                runner.validation_items = states
+                validation = {key: rounds[0][key] for key in (
+                    "schema_version", "layout_version", "benchmark", "source")}
+                validation["training_allowed"] = False
+                validation.update({"dev_items": states, "dev_sequences": [sequence]})
+                validation["manifest_sha256"] = canonical_sha256(validation)
+                validation_file = tmp / "validation.json"
+                validation_file.write_text(json.dumps(validation))
+                selected = tmp / "selected"
+                selection_args = list(argv)
+                selection_args[selection_args.index("--run-root") + 1] = str(selected)
+                with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "2"}):
+                    self.assertEqual(campaign.main([
+                        *selection_args, "--execute", "--validation-manifest", str(validation_file),
+                        "--keep-margin", "0.02", "--rollout-vllm", "vllm", "--rollout-gpus", "0,1",
+                    ]), 0)
+                records = json.loads((selected / "STATE.json").read_text())["rounds"]
+                self.assertEqual(records[0]["checkpoint_selection"]["disposition"], "rolled_back")
+                self.assertEqual(records[1]["checkpoint_selection"]["parent_adapter_sha256"],
+                                 {"o": o_sha, "reader": reader_sha})
+                self.assertEqual(records[1]["checkpoint_selection"]["disposition"], "accepted")
+                first_events = {event["phase"]: event["command"] for event in records[0]["events"]}
+                self.assertEqual(value(first_events["o_collect_serve_up"], "--reader-adapter"),
+                                 str(reader_init))
+                self.assertEqual(value(first_events["o_collect"], "--vllm-runtime"),
+                                 value(first_events["o_collect_serve_down"], "--runtime"))
+
+                same_video = next(item for item in all_items if item["video"] in training_videos)
+                alias = "renamed-validation-video"
+                aliased_items, aliased_sequence = manifest._states_for_video(
+                    alias, [dict(same_video, video=alias)])
+                validation.update(dev_items=aliased_items, dev_sequences=[aliased_sequence])
+                del validation["manifest_sha256"]
+                validation["manifest_sha256"] = canonical_sha256(validation)
+                validation_file.write_text(json.dumps(validation))
+                before = len(commands)
+                with contextlib.redirect_stderr(io.StringIO()) as error:
+                    self.assertEqual(campaign.main([
+                        *selection_args, "--execute", "--validation-manifest",
+                        str(validation_file), "--keep-margin", "0.02",
+                    ]), 2)
+                self.assertIn("validation videos overlap training round", error.getvalue())
                 self.assertEqual(len(commands), before)
 
 

@@ -6,12 +6,34 @@ global promotion and terminal transitions inside a bounded run.
 
 from __future__ import annotations
 
+import hashlib
 import re
+
+from ..harness.frames import TOKENS_PER_FRAME
 
 
 REVISION = re.compile(r"\bR(\d+)\b")
 READ_WINDOW = re.compile(
     r"Read seconds\s+([0-9]+(?:\.[0-9]+)?)\s+to\s+([0-9]+(?:\.[0-9]+)?)")
+
+
+class ScriptedFrames:
+    """Supply frame identities and timestamps without opening a video."""
+
+    def __init__(self, video_path):
+        self.video_path = video_path
+
+    def window(self, start, end, n):
+        from PIL import Image
+
+        triples = []
+        for index in range(n):
+            second = start + (index + 0.5) * (end - start) / n
+            key = f"{self.video_path}:{second:.6f}".encode("utf-8")
+            color = tuple(hashlib.sha256(key).digest()[:3])
+            image = Image.new("RGB", (32, 32), color)
+            triples.append((image, second, hashlib.md5(image.tobytes()).hexdigest()))
+        return triples
 
 
 class ScriptedSmokeClient:
@@ -38,7 +60,7 @@ class ScriptedSmokeClient:
             reply = match.group(1).strip() if match else "ACTION: ABSTAIN no valid action"
         completion_ids = [1]
         usage = {
-            "prompt_tokens": max(100, len(list(images)) * 500 + 100),
+            "prompt_tokens": 100 + TOKENS_PER_FRAME * len(images),
             "completion_tokens": 1,
             "finish_reason": "stop",
             "prompt_token_ids": [1],

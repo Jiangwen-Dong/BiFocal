@@ -61,7 +61,7 @@ def _canonical_sha256(value):
     return hashlib.sha256(raw).hexdigest()
 
 
-def _verify_manifest(manifest):
+def _verify_manifest(manifest, mode="collect"):
     declared = str(manifest.get("manifest_sha256") or "")
     if not declared:
         raise ValueError("manifest has no declared SHA-256")
@@ -78,10 +78,11 @@ def _verify_manifest(manifest):
     if manifest.get("schema_version") != allowed_schemas.get(benchmark):
         raise ValueError("unexpected online-sequence manifest schema")
     if benchmark == "mlvu":
-        if manifest.get("training_allowed") is not True:
-            raise ValueError("MLVU manifest does not permit training")
-        if manifest.get("training_scope") != "development_split":
-            raise ValueError("MLVU training scope is not the development split")
+        if mode == "collect":
+            if manifest.get("training_allowed") is not True:
+                raise ValueError("MLVU manifest does not permit training")
+            if manifest.get("training_scope") != "development_split":
+                raise ValueError("MLVU training scope is not the development split")
         source = manifest.get("source") or {}
         data_root = os.path.abspath(str(source.get("data_root") or ""))
         if not data_root or not os.path.isdir(data_root):
@@ -101,12 +102,14 @@ def _serving(args):
     if not getattr(args, "vllm_runtime", ""):
         return {"model_revision": "local:" + args.model_sha256[:16]}
     runtime = _vllm_runtime(args)
+    training = args.mode == "collect"
     return {**RS.public_runtime(runtime),
             "model_sha256": runtime.get("model_content_sha256"),
-            "evaluation_only": True, "excluded_from_ppo": True,
-            # vLLM serves the base model. The identity adapter is zero-initialized
-            # and only recorded by hash; no LoRA is loaded by the server.
-            "adapter_served": False}
+            "evaluation_only": not training, "excluded_from_ppo": not training,
+            "adapter_served": training,
+            "adapter_sha256": {role: entry["sha256"] for role, entry in
+                               (runtime.get("adapters") or {}).items()},
+            "ppo_sampling_backend": "huggingface" if training else None}
 
 
 def _settings(args, state, snapshot_sha, split):
@@ -126,10 +129,10 @@ def _settings(args, state, snapshot_sha, split):
         "o_adapter": os.path.abspath(args.adapter),
         "o_adapter_sha256": str(args.adapter_sha256),
         "reader_adapter": (os.path.abspath(args.reader_adapter)
-                           if args.reader_policy else ""),
+                           if args.reader_adapter else ""),
         "reader_adapter_sha256": (
-            str(args.reader_adapter_sha256) if args.reader_policy else ""),
-        "adapter_roles": (["turn", "loopread"] if args.reader_policy
+            str(args.reader_adapter_sha256) if args.reader_adapter else ""),
+        "adapter_roles": (["turn", "loopread"] if args.reader_adapter
                           else ["turn"]),
         "reader_policy_training": bool(args.reader_policy),
         "reader_schema_version": int(getattr(
@@ -171,7 +174,7 @@ def _settings(args, state, snapshot_sha, split):
     }
 
 
-def _diagnostic_question_ready(result):
+def _evaluation_question_ready(result):
     outcome = result.get("outcome") or {}
     return bool(
         not result.get("forced_failure")
@@ -195,14 +198,25 @@ def _vllm_runtime(args):
 def _make_client(args):
     if getattr(args, "scripted_smoke_client", False):
         return SSC.ScriptedSmokeClient()
-    if getattr(args, "vllm_runtime", ""):
+    remote = None
+    if args.vllm_runtime:
         from ..serving import vllm as VC
-        return VC.RoleClient(_vllm_runtime(args))
-    return LC.LocalClient(
+        runtime = _vllm_runtime(args)
+        if runtime.get("model_content_sha256") != args.model_sha256:
+            raise ValueError("vLLM runtime model hash differs from the launch record")
+        remote = VC.RoleClient(runtime)
+        if args.mode == "evaluate":
+            return remote
+        for role, digest in (("o", args.adapter_sha256),
+                             ("reader", args.reader_adapter_sha256)):
+            if (remote.adapters.get(role) or {}).get("sha256") != digest:
+                raise ValueError("vLLM runtime adapter hash differs for " + role)
+    local = LC.LocalClient(
         model_dir=args.model, adapter=args.adapter,
-        reader_adapter=(args.reader_adapter if args.reader_policy else None),
+        reader_adapter=args.reader_adapter or None,
         load_in_4bit=bool(getattr(args, "load_in_4bit", False)),
         teacher_forced_logprobs=(args.mode == "collect"))
+    return VC.RolloutClient(local, remote, args.reader_policy) if remote else local
 
 
 def _chunk_windows(state):
@@ -357,9 +371,9 @@ def _run_sequences(args, states, expected_questions, split, benchmark):
         seeds = [int(args.policy_seed)]
     forced = _forced_failure(args.force_fail)
     client = _make_client(args)
-    adapter_roles = ("turn", "loopread") if args.reader_policy else ("turn",)
+    adapter_roles = ("turn", "loopread") if args.reader_adapter else ("turn",)
     role_adapters = ({"turn": "o", "loopread": "reader"}
-                     if args.reader_policy else None)
+                     if args.reader_adapter else None)
     calls = []
     calls_path = os.path.join(args.out, "calls.jsonl")
     progress_path = os.path.join(args.out, "progress.json")
@@ -447,15 +461,17 @@ def _run_sequences(args, states, expected_questions, split, benchmark):
                 turn_max_new_tokens=args.turn_max_new_tokens,
                 run_id=run_name, adapter_roles=adapter_roles,
                 turn_parser=A.action_log, policy_top_p=1.0,
-                reader_policy=bool(args.reader_policy),
+                reader_policy=bool(args.reader_adapter),
                 role_adapters=role_adapters,
                 reader_use_cache=(True if getattr(
                     args, "smoke_use_cache", False) else None))
+            cutter = (SSC.ScriptedFrames(state["video_path"])
+                      if args.scripted_smoke_client else
+                      K.Frames(state["video_path"], state["frame_dir"]))
             row = A.run_question(
                 ask, tree, str(state["question"]),
                 _chunk_windows(state),
-                RC.frames_of_factory(K.Frames(
-                    state["video_path"], state["frame_dir"])),
+                RC.frames_of_factory(cutter),
                 max_turns=A.turn_cap(len(_chunk_windows(state))),
                 frame_cap=args.frame_cap, root=tree.root,
                 question_number=question_number, call_cap=args.max_calls,
@@ -467,7 +483,7 @@ def _run_sequences(args, states, expected_questions, split, benchmark):
                 reader_temperature=(float(args.reader_temperature)
                                     if args.reader_policy else 0.0),
                 reader_seed=(int(seed) if args.reader_policy else None),
-                reader_policy=bool(args.reader_policy),
+                reader_policy=bool(args.reader_adapter),
                 reader_schema_version=int(args.reader_schema_version),
                 review_temperature=0.0, allow_read_window=False,
                 legality_only=True, memory_use=True, menu_mode=True,
@@ -578,9 +594,8 @@ def _run_sequences(args, states, expected_questions, split, benchmark):
                         "seed": int(seed)}, "no episode row was produced")
             ledger.finalize(video, question_number, kept, blockers)
 
-        if getattr(args, "scripted_smoke_client", False) \
-                or getattr(args, "vllm_runtime", ""):
-            question_ready = _diagnostic_question_ready
+        if args.mode == "evaluate" or args.scripted_smoke_client:
+            question_ready = _evaluation_question_ready
         elif args.reader_policy:
             question_ready = lambda result: bool(
                 result.get("reader_training_ready"))
@@ -699,8 +714,7 @@ def _run_sequences(args, states, expected_questions, split, benchmark):
     clean_gate_passes = clean_groups >= required_clean
     gate_passes = bool(
         (sequence_audit["passes"] if sequence_audit is not None
-         else not any(not check.get("restored")
-                      for check in rollback_checks))
+         else all(check.get("restored") for check in rollback_checks))
         and clean_gate_passes and ledger.errors == 0)
     report = {
         "schema_version": SCHEMA_VERSION,
@@ -808,6 +822,8 @@ def _run_sequences(args, states, expected_questions, split, benchmark):
                    "round": ledger.ctx["round"]},
         "gate_passes": bool(gate_passes),
     }
+    if args.vllm_runtime:
+        report["serving"] = _serving(args)
     _write_json(os.path.join(args.out, "RUN.json"), report)
     print(json.dumps(report, indent=2, sort_keys=True))
     if args.require_gate and not gate_passes:
@@ -820,7 +836,7 @@ def run(args):
                                  "adapter_model.safetensors")) \
             != args.adapter_sha256:
         raise ValueError("adapter hash differs from the launch record")
-    if args.reader_policy:
+    if args.reader_policy or args.reader_adapter or args.reader_adapter_sha256:
         if not args.reader_adapter or not args.reader_adapter_sha256:
             raise ValueError("Reader policy needs an adapter and SHA-256")
         if _sha256_file(os.path.join(
@@ -831,7 +847,7 @@ def run(args):
         raise ValueError("base model hash differs from the launch record")
     with open(args.manifest, encoding="utf-8") as handle:
         manifest = json.load(handle)
-    benchmark = _verify_manifest(manifest)
+    benchmark = _verify_manifest(manifest, mode=args.mode)
     _validate_sequence_layout(
         manifest, args.mode, args.questions_per_sequence,
         evaluation_split=args.evaluation_split)
@@ -966,8 +982,7 @@ def build_parser():
                              "answer from the evidence read so far instead of "
                              "leaving ABSTAIN as the only legal action")
     parser.add_argument("--vllm-runtime", default="",
-                        help="evaluation only: serve every role from a running "
-                             "vLLM lane described by this runtime file")
+                        help="vLLM lanes for frozen rollout roles or diagnostic evaluation")
     parser.add_argument("--code-commit", default="")
     parser.add_argument("--round-id", default="")
     parser.add_argument("--force-fail", default="")
@@ -994,14 +1009,13 @@ def main(argv=None):
     if args.scripted_smoke_client and not args.diagnostic_only:
         parser.error("--scripted-smoke-client requires --diagnostic-only")
     if args.vllm_runtime:
-        if args.mode != "evaluate":
-            parser.error("--vllm-runtime is for evaluate mode only")
-        if not args.diagnostic_only:
-            parser.error("--vllm-runtime requires --diagnostic-only: vLLM "
-                         "traces are never PPO evidence")
-        if args.scripted_smoke_client or args.reader_policy:
-            parser.error("--vllm-runtime excludes the scripted client and "
-                         "a Reader policy")
+        if args.smoke or args.load_in_4bit:
+            parser.error("--vllm-runtime requires a regular BF16 run")
+        if args.mode == "evaluate" and (not args.diagnostic_only or args.reader_adapter
+                                        or args.reader_policy):
+            parser.error("vLLM evaluation is a base-model diagnostic")
+        if args.mode == "collect" and not args.reader_adapter:
+            parser.error("vLLM rollout collection requires both role adapters")
     if args.questions_per_sequence < 0:
         parser.error("--questions-per-sequence must be non-negative")
     if args.limit_questions < 0:

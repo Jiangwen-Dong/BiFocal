@@ -24,7 +24,7 @@ vision = [
   "transformers",
   "vllm",
 ]
-test = ["pytest>=8,<9"]
+test = ["Pillow", "pytest>=8,<9"]
 
 [project.scripts]
 bifocal = "bifocal.cli:main"

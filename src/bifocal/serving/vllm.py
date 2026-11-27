@@ -132,6 +132,8 @@ class RoleClient:
             for lane, entry in self.config["lanes"].items()
         })
         self.last_metadata = None
+        self.adapters = runtime.get("adapters") or {}
+        self.active_adapter = ""
 
     @classmethod
     def from_runtime(cls, path, **kwargs):
@@ -140,13 +142,26 @@ class RoleClient:
     def route_for(self, role, owner_chunk=None):
         return R.route_metadata(self.config, self.profile, role, owner_chunk=owner_chunk)
 
-    def _request(self, lane_entry, payload, request_id):
+    def use_adapter_role(self, role, role_adapters):
+        self.active_adapter = next(
+            (name for family, name in role_adapters.items()
+             if role == family or role.startswith(family + "-")), "")
+        if self.active_adapter and self.active_adapter not in self.adapters:
+            raise R.ServingError("vLLM adapter is not loaded: " + self.active_adapter)
+        return bool(self.active_adapter)
+
+    def _request(self, lane_entry, payload, request_id, max_seconds=None):
         endpoint = str(lane_entry["endpoint"]).rstrip("/") + "/chat/completions"
         last_error = None
+        deadline = time.monotonic() + (self.timeout if max_seconds is None
+                                      else min(self.timeout, float(max_seconds)))
         for retry in range(self.max_retries + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
                 response = self.transport(endpoint, payload,
-                                          {"X-Request-ID": request_id}, self.timeout)
+                                          {"X-Request-ID": request_id}, remaining)
                 return response, retry
             except urllib.error.HTTPError as error:
                 detail = _http_error_detail(error)
@@ -157,19 +172,21 @@ class RoleClient:
             except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
                 last_error = error
             if retry < self.max_retries:
-                time.sleep(min(2.0, 0.25 * (2 ** retry)))
-        raise R.ServingError("vLLM lane failed after %d attempts: %s"
-                             % (self.max_retries + 1, last_error))
+                time.sleep(max(0.0, min(2.0, 0.25 * (2 ** retry),
+                                        deadline - time.monotonic())))
+        raise R.ServingError("vLLM lane failed: %s" % (last_error or "deadline exceeded"))
 
     def chat(self, text, images=(), max_tokens=512, temperature=0.0, seed=None,
-             role="", request_id="", owner_chunk=None, **_):
+             role="", request_id="", owner_chunk=None, max_seconds=None, **_):
         route = self.route_for(role, owner_chunk=owner_chunk)
         lane = route["lane"]
         if lane not in self.lanes:
             raise R.ServingError("lane %s has no runtime endpoint" % lane)
         lane_entry = self.lanes[lane]
+        adapter = self.adapters.get(self.active_adapter) or {}
         payload = {
-            "model": self.runtime.get("served_model_name", "qwen3-vl-8b"),
+            "model": adapter.get("name",
+                                 self.runtime.get("served_model_name", "qwen3-vl-8b")),
             "messages": [{"role": "user", "content": content_blocks(text, images)}],
             "max_tokens": int(max_tokens),
             "temperature": float(temperature),
@@ -183,7 +200,7 @@ class RoleClient:
             payload["seed"] = int(seed)
 
         def request():
-            return self._request(lane_entry, payload, request_id)
+            return self._request(lane_entry, payload, request_id, max_seconds)
 
         trace = self.scheduler.call(lane, request_id, request)
         response, retry = trace["result"]
@@ -210,6 +227,9 @@ class RoleClient:
             "server_label": lane_entry.get("server_label"),
             "perspective": lane_entry.get("perspective"),
             "request_id": request_id,
+            "adapter_active": bool(adapter),
+            "adapter_name": self.active_adapter,
+            "adapter_path": adapter.get("path", ""),
             "retry_number": retry,
             "queue_seconds": round(trace["queue_seconds"], 6),
             "request_seconds": round(trace["request_seconds"], 6),
@@ -219,4 +239,29 @@ class RoleClient:
             metadata["owner_chunk"] = int(owner_chunk)
         self.last_metadata = metadata
         return reply, usage, trace["request_seconds"]
+
+
+class RolloutClient:
+    """Serve frozen calls remotely and retain local PPO token records."""
+
+    def __init__(self, local, remote, train_reader):
+        self.local = local
+        self.remote = remote
+        self.train_reader = train_reader
+        self.last_metadata = None
+
+    def _client(self, role):
+        # O's action trie is also required by the Reader admission audit.
+        if role == "turn" or (self.train_reader and role.startswith("loopread")):
+            return self.local
+        return self.remote
+
+    def use_adapter_role(self, role, role_adapters):
+        return self._client(role).use_adapter_role(role, role_adapters)
+
+    def chat(self, text, images=(), *, role="", **kwargs):
+        client = self._client(role)
+        result = client.chat(text, images, role=role, **kwargs)
+        self.last_metadata = client.last_metadata
+        return result
 

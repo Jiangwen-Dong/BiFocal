@@ -2,13 +2,13 @@
 
 # 🔭 BiFocal
 
-**Evolving Global and Local Memory for Multi-Agent Long-Video Reasoning**
+**Self-Evolving Local-Global Memory Agents for Long-Video Reasoning**
 
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.8-ee4c2c)](https://pytorch.org/)
 [![Model](https://img.shields.io/badge/model-Qwen3--VL--8B%20base-8A2BE2)](https://github.com/QwenLM/Qwen3-VL)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Release](https://img.shields.io/badge/release-code--only-lightgrey)](#-what-is-not-included)
+[![Release](https://img.shields.io/badge/release-code--only-lightgrey)](#-what-is-included)
 
 </div>
 
@@ -42,12 +42,10 @@ code only. Benchmark data and model weights are not included.
 ## 📋 Table of Contents
 
 - [✨ What Is Included](#-what-is-included)
-- [🚫 What Is Not Included](#-what-is-not-included)
 - [🚀 Quick Start](#-quick-start)
 - [💰 Budgets](#-budgets)
 - [🧪 Arms and Controls](#-arms-and-controls)
 - [🧾 Run Records](#-run-records)
-- [🧭 Scope and Limits](#-scope-and-limits)
 - [✅ Tests](#-tests)
 - [📄 License](#-license)
 - [🙏 Third-Party Assets](#-third-party-assets)
@@ -106,21 +104,6 @@ bifocal-code-anon/
 | `bifocal validate-run` | Check that a run directory parses and has a `RUN.json` |
 | `bifocal serve up\|status\|down` | Manage local vLLM lanes |
 | `bifocal hash-model`, `bifocal hash-adapter` | Print the hashes that run records use |
-
----
-
-## 🚫 What Is Not Included
-
-- Benchmark videos, annotations, selections, or frame caches
-- Model weights, adapters, or tokenizer files
-- Run logs, traces, checkpoints, or results
-- API keys, credentials, or private paths
-- Loaders for Video-MME and LongVideoBench, and the builder for evaluation manifests
-- Command-line switches for the unrelated-memory, flat-memory, no-grounding-check and no-revision ablations, the single-agent control, and the shared-adapter arm
-- Table-generation scripts
-
-Download data and weights outside the repository. The run record names the exact files and
-hashes that an experiment used.
 
 ---
 
@@ -244,8 +227,9 @@ This writes `manifest-round-1.json`, `manifest-round-2.json`, `manifest-round-3.
 `plan.json`. Each round holds 600 questions as 300 video groups of two questions. Each video
 appears in one round only. The campaign needs this default plan.
 
-`prepare` draws from the whole development release. It does not hold out a validation block.
-Build any validation or test manifest separately, and keep it video-disjoint from training.
+`prepare` selects from the development videos available under the data root. For checkpoint
+selection, keep the full development annotation files there and put only training-pool
+videos in that root's video tree. Use a separate frozen validation manifest for the held-out videos.
 
 ### 3️⃣ Collect rollouts
 
@@ -331,7 +315,7 @@ bifocal train --role reader \
 ```
 
 Add `--dry-run` to `bifocal train` to run the corpus and reward audits and stop before any
-update. The audits are described under [Scope and Limits](#-scope-and-limits).
+update.
 
 ### 🔁 Run the three-round campaign
 
@@ -350,6 +334,23 @@ bifocal campaign \
 The campaign needs the default plan of three rounds with 600 questions each. It requires
 exactly 300 admitted groups from each collection. Run long jobs in a detached session
 (`screen` or `tmux`) and write logs to disk.
+
+To select a checkpoint after each round, add `--validation-manifest PATH --keep-margin M`.
+The manifest must contain the frozen MLVU `dev` block, disjoint from all training rounds.
+Set `M` before the campaign, as an accuracy fraction (for example, 0.02 is two percentage
+points). The campaign evaluates the parent and candidate with the same greedy settings.
+Protocol failures receive zero credit. Infrastructure failures or missing questions require
+a rerun. A candidate advances when the lower bound of the paired 95% video bootstrap
+interval is at least `-M`. Otherwise, the next round uses the parent. `ROUND.json` records
+the decision, interval, and adapter hashes.
+
+To serve frozen calls through vLLM during rollout collection, add
+`--rollout-vllm /path/to/vllm --rollout-gpus 0,1` and set `CUDA_VISIBLE_DEVICES` to a
+separate GPU for local sampling and training. The campaign loads the current adapters
+into the lane for each collection phase and stops it before training. O's constrained
+actions and the trainable Reader's samples use local Transformers to preserve the PPO
+token and probability records. In the O phase, the frozen Reader uses its current
+adapter through vLLM. The reviewer and other frozen calls also use the lane.
 
 ### 5️⃣ Evaluate
 
@@ -382,10 +383,10 @@ bifocal validate-run "$BIFOCAL_RUNS/eval"
 bifocal compare --baseline RUN_A --candidate RUN_B
 ```
 
-`validate-run` is an integrity check, not a scientific audit. `compare` pairs the same
-question and rollout, resamples whole videos for a percentile bootstrap interval (10,000
-draws by default), and counts every excluded pair by reason. A pair counts only when both
-rows are clean and no earlier question of the same video was unclean in either arm.
+`validate-run` checks that run artifacts parse. Use matching run settings for `compare`.
+It pairs questions and resamples whole videos for a 95% bootstrap interval. Within each
+video and rollout, the first missing or unclean pair ends the set of usable pairs.
+The paper's attempted-episode accuracy scores protocol failures as zero.
 
 ### 🖥️ Optional: vLLM lanes
 
@@ -402,10 +403,11 @@ bifocal serve status --runtime "$BIFOCAL_RUNS/vllm-runtime.json"
 bifocal serve down   --runtime "$BIFOCAL_RUNS/vllm-runtime.json"
 ```
 
-In this archive, vLLM serves the **base model only**. Use it for diagnostic evaluation:
+The example above serves the base model for diagnostic evaluation:
 `bifocal evaluate ... --vllm-runtime "$BIFOCAL_RUNS/vllm-runtime.json" --diagnostic-only`.
-The run record marks such traces as excluded from PPO. Rollout collection and the
-evaluation of trained adapters use the local Transformers client with PEFT adapters.
+For frozen rollout calls, start the lane with `--o-adapter` and `--reader-adapter`, then
+pass its runtime file to `bifocal collect --vllm-runtime` along with both adapter hashes.
+Evaluation of trained adapters uses the local Transformers client with PEFT adapters.
 
 Lanes launch with `--disable-mm-preprocessor-cache`, because the vLLM 0.11 multimodal cache
 can assert under concurrent Reader calls.
@@ -416,7 +418,8 @@ can assert under concurrent Reader calls.
 
 Every question has caps on calls, frames, time, and tokens. Set them with `--max-calls`,
 `--frame-cap`, `--max-minutes` and `--max-tokens` on `collect`, `evaluate` and `campaign`.
-The token cap counts prompt plus generated tokens over all calls of the question. The
+The token cap counts prompt plus generated tokens over all calls of the question. A reply
+that crosses the cap is logged and the question is stopped. The
 defaults are budget B2. The three levels are identical for every arm:
 
 | Level | `--max-calls` | `--frame-cap` | `--max-minutes` | `--max-tokens` |
@@ -466,8 +469,8 @@ python -m pytest -q
 ```
 
 The tests are offline. They do not load a model, open a video, or need a GPU. One test
-builds a small synthetic MLVU tree and runs `prepare`, `collect` with a scripted client, and
-`validate-run` end to end.
+runs `prepare`, scripted collection and evaluation, and `validate-run` on synthetic data.
+Pillow stores the generated frames during the test.
 
 ---
 

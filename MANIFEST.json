@@ -1,5 +1,5 @@
 {
-  "file_count": 61,
+  "file_count": 62,
   "files": [
     {
       "bytes": 66,
@@ -12,9 +12,9 @@
       "sha256": "92039f3dc813908ab8e889675ec4c7582449eec2491664eea0f1254281d78ade"
     },
     {
-      "bytes": 23026,
+      "bytes": 21977,
       "path": "README.md",
-      "sha256": "9102e6fb439e5f1160b4951026a29e490465928537d70a60e6525e2beb1f920e"
+      "sha256": "9035bb424a4ecfa19a59e62a1a906f7726820ea4366265a90dafb2b1938da7f5"
     },
     {
       "bytes": 1905,
@@ -37,9 +37,9 @@
       "sha256": "0b51715aeeb5d3bda5562c6431dd3fedded4fd669233d2d7a8173a1b57136180"
     },
     {
-      "bytes": 732,
+      "bytes": 742,
       "path": "pyproject.toml",
-      "sha256": "5e522419844854e1fcdbeb6e7a3427cfdda3cef06a53240964c5401f61a56c48"
+      "sha256": "c1b345cb32dccdf14a8ccca6e3ee105a4a26c16bfdcab96740685a37fe0c541a"
     },
     {
       "bytes": 179,
@@ -62,9 +62,9 @@
       "sha256": "61daaf9dc9b20fb97b88e515655b72a78546ace71f495fd13093277cba3f76bd"
     },
     {
-      "bytes": 19367,
+      "bytes": 19511,
       "path": "src/bifocal/harness/calls.py",
-      "sha256": "adb75a79de713ce0f2bd606ed2f6c4ec25617db40765b86fd78d053c2a656d03"
+      "sha256": "f01f47d17bf61027ec2e87b95d2d5db8fb62de2c7f009b3121bb25374d8736ad"
     },
     {
       "bytes": 4277,
@@ -147,9 +147,9 @@
       "sha256": "5c35110868c0e44a43793fbc7a3a404f60b03afc6060cb3874e793b64f8c56f9"
     },
     {
-      "bytes": 26443,
+      "bytes": 32837,
       "path": "src/bifocal/rl/campaign.py",
-      "sha256": "965275a918077eb92a8b81b3522d79351ffc65e605b5c9d34a2b480374ada024"
+      "sha256": "64d27694bcc1fda491e5a170af3f7ebaa89ae854569783fae29bde643b21ea78"
     },
     {
       "bytes": 48197,
@@ -157,9 +157,9 @@
       "sha256": "ac5d278473857969164f53bf23e742341d9fefd8258b28817454704a582d97ae"
     },
     {
-      "bytes": 48678,
+      "bytes": 49607,
       "path": "src/bifocal/rl/collect_sequence.py",
-      "sha256": "670595ec9324f532415b2affada0b3faed433671bb1f5291904c00c4b2b6fd60"
+      "sha256": "6854cbc798d528b9f89134dd9ed037b6031245ad8facb766c1f440ff5f43dbc8"
     },
     {
       "bytes": 8264,
@@ -182,9 +182,9 @@
       "sha256": "25755cff11966b8cc3126e423bc2022d6d76062a8f4eb61b8ce387638f45005f"
     },
     {
-      "bytes": 3654,
+      "bytes": 4360,
       "path": "src/bifocal/rl/scripted_client.py",
-      "sha256": "57f71acb518a5a0a3de1c12a520c5d3fa54b45b81b139a36c04aadabbe70d4b0"
+      "sha256": "124c5e70921c4caafbb9f36b0254b5064dc2a0a6d1e3c40b3ea3d04354747dc5"
     },
     {
       "bytes": 35076,
@@ -222,14 +222,14 @@
       "sha256": "3defcef4779be57bb394fc313e23df011428cbe13928079d2ba30b0a29f7931a"
     },
     {
-      "bytes": 8935,
+      "bytes": 10935,
       "path": "src/bifocal/serving/vllm.py",
-      "sha256": "8973d9e6f387d38855909ecff1f781aa2e8102882e161e875be438dc9b7cdb8d"
+      "sha256": "8fa2cc0688b4ffc74d7bbe500a88be12bade99513886e8775482bca8775ba6a7"
     },
     {
-      "bytes": 12283,
+      "bytes": 13148,
       "path": "src/bifocal/serving/vllm_process.py",
-      "sha256": "b3b9e4e5eeb14e838dc168f2cd480ad5aa683b20ea39239d7304e55eca9ba6d1"
+      "sha256": "d97c0ac64fb0edda2e1b8a551cd915f4c61368e30d2caf0fdf94594a3fa2de06"
     },
     {
       "bytes": 624,
@@ -242,9 +242,9 @@
       "sha256": "6106472a4aaf380930e610538d2654a9175353f23e262aafcbdbb48c39fb5455"
     },
     {
-      "bytes": 6352,
+      "bytes": 6558,
       "path": "src/bifocal/workflows/compare.py",
-      "sha256": "cca135a03bf87cf3247cbb4662a7a2c7cb7672bd4eb2b336f6a99b71d8b822fe"
+      "sha256": "eb97d62c0e3e0ea7394218f95aecff631178dfb74a529f57821ceec4d6b86f48"
     },
     {
       "bytes": 6493,
@@ -267,19 +267,24 @@
       "sha256": "66dbb7a6195a983c82b7ff35296c59148a159505cf37d6f348b95032ec9e14da"
     },
     {
+      "bytes": 3170,
+      "path": "src/bifocal/workflows/selection.py",
+      "sha256": "cf5c2165a79cbcf5f12c28bea53b36b9aafc7b2b78daec3da183a0fadc37c79b"
+    },
+    {
       "bytes": 1225,
       "path": "src/bifocal/workflows/validation.py",
       "sha256": "0456540634c5e7a69e05d3f272f1e3772d6b779329ab9deda2cf53180e7adfb0"
     },
     {
-      "bytes": 7774,
+      "bytes": 16215,
       "path": "tests/test_campaign.py",
-      "sha256": "fbc905849af22310c6e5fdd64814acead7d21f08020bfd12eeb72f8cbf4b083b"
+      "sha256": "7c9aa3e164efef7526051d8143b4e21d02c386181e526d6aded8385bcd80095f"
     },
     {
-      "bytes": 3090,
+      "bytes": 3846,
       "path": "tests/test_harness.py",
-      "sha256": "c4973ac7487c38b0277c0fef70de83191b5a67000a8906d1d337ff89d750ec1e"
+      "sha256": "a71329272a5797adf271748c81ec67cf13f662f1b702fb54778941ad576b99fe"
     },
     {
       "bytes": 3130,
@@ -287,14 +292,14 @@
       "sha256": "50fe787d6212c8a8d846c6c8e0904e2c5a2abc487772c35f93272dfca2671d3c"
     },
     {
-      "bytes": 14667,
+      "bytes": 15803,
       "path": "tests/test_package.py",
-      "sha256": "e7c7044cedf9dbfac2d506b2d0ae2d8f649809e999a55cc18c0af5afe18b20a1"
+      "sha256": "5ed8d755f2e80181e3c4a7cdf3d9e4cfa0db423d5043253fe36a6ecd68ad8cd3"
     },
     {
-      "bytes": 4895,
+      "bytes": 6750,
       "path": "tests/test_pipeline.py",
-      "sha256": "373d51974a3efee613b973525ffee8bb8f73c5a551f25d26e10e9aac3b637523"
+      "sha256": "7349e28667060a5b118ebbbf8232d2fca245deed3d3033249994213d8d62c7ce"
     },
     {
       "bytes": 5432,

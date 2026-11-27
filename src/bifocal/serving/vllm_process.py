@@ -111,6 +111,13 @@ def _vllm_command(args, lane, port):
         command.append("--enable-prefix-caching")
     else:
         command.append("--no-enable-prefix-caching")
+    adapters = getattr(args, "adapters", {})
+    if adapters:
+        command.extend(["--enable-lora", "--max-lora-rank", "64",
+                        "--max-loras", str(len(adapters)),
+                        "--lora-modules", *[
+                            "%s=%s" % (entry["name"], entry["path"])
+                            for entry in adapters.values()]])
     return command
 
 
@@ -135,6 +142,16 @@ def start(args, query_fn=G.query_gpus, spawn_fn=subprocess.Popen,
     config = R.load_config(args.config)
     pairs = R.parse_lane_pairs(args.lane_gpus, args.profile, config)
     model_content_sha256 = digest_fn(args.model)
+    args.adapters = {}
+    for role in ("o", "reader"):
+        path = getattr(args, role + "_adapter", "")
+        if path:
+            path = str(Path(path).expanduser().resolve())
+            args.adapters[role] = {
+                "name": "bifocal-" + role,
+                "path": path,
+                "sha256": R.adapter_content_sha256(path),
+            }
     runtime_path = Path(args.runtime).expanduser().resolve()
     if runtime_path.exists():
         raise R.ServingError("runtime record already exists: %s" % runtime_path)
@@ -195,6 +212,7 @@ def start(args, query_fn=G.query_gpus, spawn_fn=subprocess.Popen,
             "model_revision": args.model_revision,
             "model_content_sha256": model_content_sha256,
             "served_model_name": args.served_model_name,
+            "adapters": args.adapters,
             "tensor_parallel_size": 2,
             "prefix_caching": bool(args.prefix_caching),
             "mm_preprocessor_cache": False,
@@ -293,6 +311,8 @@ def parser():
     up.add_argument("--model", required=True)
     up.add_argument("--model-revision", required=True)
     up.add_argument("--served-model-name", default="qwen3-vl-8b")
+    up.add_argument("--o-adapter", default="")
+    up.add_argument("--reader-adapter", default="")
     up.add_argument("--max-model-len", type=int, default=32768)
     up.add_argument("--gpu-memory-utilization", type=float, default=0.85)
     up.add_argument("--image-limit", type=int, default=64,

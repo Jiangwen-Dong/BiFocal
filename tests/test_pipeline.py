@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,8 +43,8 @@ def write_mlvu(data_root, videos=12):
         for offset in range(2):
             rows[TASKS[(index + offset) % len(TASKS)]].append({
                 "video": name, "duration": 120.0 + index,
-                "question": "question %d.%d" % (index, offset),
-                "candidates": ["a", "b", "c", "d"], "answer": "b",
+                "question": "What color is the sky in scene %d.%d?" % (index, offset),
+                "candidates": ["white", "blue", "gray", "red"], "answer": "blue",
             })
     for task, task_rows in rows.items():
         (base / "json" / (task + ".json")).write_text(json.dumps(task_rows))
@@ -73,33 +74,66 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(len(adapter_sha), 64)
 
             common = [
-                "--manifest", manifest, "--model", model,
+                "--model", model,
                 "--model-sha256", model_sha, "--adapter", adapter,
                 "--adapter-sha256", adapter_sha,
                 "--card-list-visible", "--card-local-visible",
                 "--card-global-visible", "--cards-per-scope", 2,
                 "--force-card-check", "--budget-answer",
-                "--smoke", "--limit-videos", 2,
-                "--scripted-smoke-client", "--diagnostic-only",
             ]
+            smoke = [*common, "--manifest", manifest, "--smoke", "--limit-videos", 2,
+                     "--scripted-smoke-client", "--diagnostic-only"]
             # The default of six questions per sequence does not fit the
             # two-question groups that `prepare` writes.
-            wrong = bifocal("collect", *common, "--out", tmp / "wrong",
+            wrong = bifocal("collect", *smoke, "--out", tmp / "wrong",
                             "--run-id", "wrong")
             self.assertEqual(wrong.returncode, 2)
             self.assertIn("different question count", wrong.stderr)
 
             out = tmp / "collect"
-            result = bifocal("collect", *common, "--out", out,
+            result = bifocal("collect", *smoke, "--out", out,
                              "--run-id", "smoke", "--questions-per-sequence", 2)
             self.assertEqual(result.returncode, 0, result.stderr)
             record = json.loads((out / "RUN.json").read_text())
             self.assertEqual(record["questions_per_sequence"], 2)
             self.assertEqual(record["videos"], 2)
+            self.assertEqual(record["question_episodes"], 16)
+            self.assertGreater(record["frames"], 0)
             self.assertTrue((out / "question-ledger.jsonl").is_file())
 
             report = json.loads(bifocal("validate-run", out).stdout)
             self.assertTrue(report["ok"])
+
+            self.check_evaluation(manifest, common, tmp / "eval")
+
+    def check_evaluation(self, training_manifest, common, out):
+        from bifocal.cli import main
+        from bifocal.memory.artifacts import canonical_sha256
+        from bifocal.rl.scripted_client import ScriptedFrames, ScriptedSmokeClient
+
+        source = json.loads(training_manifest.read_text())
+        source["test_items"] = source.pop("train_states")
+        source["test_sequences"] = source.pop("train_sequences")
+        source["training_allowed"] = False
+        source.pop("manifest_sha256")
+        manifest = out.with_suffix(".json")
+        args = ["evaluate", *map(str, common), "--manifest", str(manifest),
+                "--out", str(out), "--run-id", "eval", "--evaluation-split", "test",
+                "--questions-per-sequence", "0"]
+
+        # The scripted client has no PPO replay data. Completed evaluations
+        # still keep their memory and ledger rows across the video sequence.
+        source["manifest_sha256"] = canonical_sha256(source)
+        manifest.write_text(json.dumps(source))
+        with (mock.patch("bifocal.rl.collect_sequence._make_client",
+                         return_value=ScriptedSmokeClient()),
+              mock.patch("bifocal.harness.frames.Frames",
+                         side_effect=lambda path, cache: ScriptedFrames(path)),
+              mock.patch("builtins.print")):
+            self.assertEqual(main(args), 0)
+        rows = [json.loads(line) for line in (out / "question-ledger.jsonl").read_text().splitlines()]
+        self.assertEqual(len(rows), 4)
+        self.assertTrue(all(row["clean"] for row in rows), rows)
 
     def test_prepare_rejects_the_mlvu_subfolder_as_data_root(self):
         with tempfile.TemporaryDirectory() as tmp:

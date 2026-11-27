@@ -15,6 +15,8 @@ import time
 
 from ..serving import lanes as RS
 from ..workflows.manifest import VIDEO_GROUP_QUESTIONS
+from ..workflows import selection
+from . import collect_sequence
 
 
 SCHEMA_VERSION = "mlvu-bifocal-rl-campaign-v1"
@@ -112,13 +114,14 @@ def _collect_command(args, manifest, out, run_id, round_index, phase,
         "--force-card-check",
         "--budget-answer",
     ])
-    if phase == "reader":
+    if phase == "reader" or reader_adapter:
         command.extend([
-            "--reader-policy",
             "--reader-adapter", reader_adapter,
             "--reader-adapter-sha256", reader_sha,
             "--reader-temperature", args.temperature,
         ])
+    if phase == "reader":
+        command.append("--reader-policy")
     return command
 
 
@@ -191,6 +194,49 @@ def _require_success(result, phase):
             phase, result["returncode"], result["log"]))
 
 
+def _run_collection(args, command, out, phase, adapters, events):
+    runtime = out + "-vllm.json"
+
+    def run(command, name):
+        result = _run(command, out + "-" + name + ".log", args.code_root)
+        events.append({"phase": name, **result})
+        _require_success(result, name)
+
+    if not args.rollout_vllm:
+        result = _run(command, out + ".log", args.code_root)
+        events.append({"phase": phase, **result})
+        _require_success(result, phase)
+        return
+    serve = ["-m", "bifocal.serving.vllm_process"]
+    run(_python(args, [*serve, "up", "--profile", "single",
+                      "--lane-gpus", "shared=" + args.rollout_gpus,
+                      "--runtime", runtime, "--log-dir", out + "-vllm",
+                      "--config", os.path.join(args.root, "configs", "role-lanes.json"),
+                      "--vllm", args.rollout_vllm, "--model", args.model,
+                      "--model-revision", "local:" + args.model_sha256[:16],
+                      "--o-adapter", adapters[0], "--reader-adapter", adapters[1]]),
+        phase + "_serve_up")
+    try:
+        run([*command, "--vllm-runtime", runtime], phase)
+    finally:
+        run(_python(args, [*serve, "down", "--runtime", runtime]),
+            phase + "_serve_down")
+
+
+def _evaluate_checkpoint(args, adapters, out, run_id):
+    o_adapter, o_sha, reader_adapter, reader_sha = adapters
+    command = _collect_command(args, args.validation_manifest, out, run_id, 0,
+                               "reader", o_adapter, o_sha, reader_adapter, reader_sha)
+    for flag, value in (
+            ("--mode", "evaluate"), ("--questions-per-sequence", "0"),
+            ("--temperature", "0"), ("--reader-temperature", "0"),
+            ("--off-menu-probability", "0")):
+        command[command.index(flag) + 1] = value
+    result = _run(command, out + ".log", args.code_root)
+    _require_success(result, run_id)
+    return {"phase": run_id, **result}
+
+
 def plan_campaign(args):
     rounds = []
     for index in range(1, int(args.rounds) + 1):
@@ -213,6 +259,10 @@ def plan_campaign(args):
                 "reader_collect", "reader_config", "reader_train", "record",
             ],
         })
+        if args.validation_manifest:
+            for name in ("validation_parent", "validation_candidate"):
+                rounds[-1]["outputs"][name] = os.path.join(base, name)
+                rounds[-1]["order"].insert(-1, name)
     return rounds
 
 
@@ -245,6 +295,17 @@ def _plan_fingerprint(args, o_sha, reader_sha):
             "turn_new_tokens": int(args.turn_new_tokens),
         },
     }
+    if args.validation_manifest:
+        payload["validation"] = {
+            "manifest_sha256": _sha256(args.validation_manifest),
+            "keep_margin": args.keep_margin,
+        }
+    if args.rollout_vllm:
+        payload["vllm"] = {
+            "executable": args.rollout_vllm, "gpus": args.rollout_gpus,
+            "role_config_sha256": _sha256(
+                os.path.join(args.root, "configs", "role-lanes.json")),
+        }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest(), payload
 
@@ -355,10 +416,36 @@ def _validate_inputs(args):
     if int(args.min_groups) < required_groups:
         raise ValueError(
             "--min-groups is below the template floor of %d" % required_groups)
+    if args.rollout_vllm:
+        cards = RS.parse_gpu_pair(args.rollout_gpus)
+        local_gpu = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+        if not local_gpu.isdecimal() or int(local_gpu) in cards:
+            raise ValueError("set CUDA_VISIBLE_DEVICES to one GPU outside the vLLM pair")
+    if args.validation_manifest:
+        manifest = _json(args.validation_manifest)
+        if collect_sequence._verify_manifest(manifest, mode="evaluate") != "mlvu":
+            raise ValueError("campaign validation requires a frozen MLVU dev manifest")
+        collect_sequence._validate_sequence_layout(manifest, "evaluate", 0, "dev")
+        items = manifest["dev_items"]
+        videos = {item["video"] for item in items}
+        video_names = {os.path.basename(item["video_path"]) for item in items}
+        if not videos:
+            raise ValueError("validation manifest has no dev items")
+        if len({item["uid"] for item in items}) != len(items):
+            raise ValueError("validation manifest repeats a question ID")
+        for index in range(1, int(args.rounds) + 1):
+            training = _json(os.path.join(args.plan_dir, "manifest-round-%d.json" % index))
+            if manifest["source"]["annotation_sha256"] != training["source"]["annotation_sha256"]:
+                raise ValueError("training and validation annotation hashes differ")
+            if any(item["video"] in videos or os.path.basename(item["video_path"]) in video_names
+                   for item in training["train_states"]):
+                raise ValueError("validation videos overlap training round %d" % index)
+        return items
+    return None
 
 
 def execute_campaign(args):
-    _validate_inputs(args)
+    validation_items = _validate_inputs(args)
     o_adapter = os.path.abspath(args.o_init_adapter)
     o_sha = args.o_init_sha256
     reader_adapter = os.path.abspath(args.reader_init_adapter)
@@ -410,14 +497,15 @@ def execute_campaign(args):
                 "round %d has partial outputs; move them away before resume" % index)
         manifest = os.path.abspath(round_plan["manifest"])
         events = []
+        parent = (o_adapter, o_sha, reader_adapter, reader_sha)
 
         o_collect = _collect_command(
             args, manifest, outputs["o_collect"],
             "mlvu-round-%d-o-collect" % index, index, "o",
-            o_adapter, o_sha)
-        result = _run(o_collect, outputs["o_collect"] + ".log", args.code_root)
-        events.append({"phase": "o_collect", **result})
-        _require_success(result, "O collection")
+            o_adapter, o_sha, reader_adapter if args.rollout_vllm or validation_items
+            else "", reader_sha)
+        _run_collection(args, o_collect, outputs["o_collect"], "o_collect",
+                        (o_adapter, reader_adapter), events)
         o_report = _json(os.path.join(outputs["o_collect"], "RUN.json"))
         o_groups = int(o_report.get("admitted_sequences") or 0)
         if o_groups != VIDEO_GROUPS_PER_ROUND:
@@ -460,9 +548,8 @@ def execute_campaign(args):
             args, manifest, outputs["reader_collect"],
             "mlvu-round-%d-reader-collect" % index, index, "reader",
             o_adapter, o_sha, reader_adapter, reader_sha)
-        result = _run(reader_collect, outputs["reader_collect"] + ".log", args.code_root)
-        events.append({"phase": "reader_collect", **result})
-        _require_success(result, "Reader collection")
+        _run_collection(args, reader_collect, outputs["reader_collect"], "reader_collect",
+                        (o_adapter, reader_adapter), events)
         reader_report = _json(os.path.join(outputs["reader_collect"], "RUN.json"))
         reader_groups = int(reader_report.get("admitted_sequences") or 0)
         if reader_groups != VIDEO_GROUPS_PER_ROUND:
@@ -494,6 +581,21 @@ def execute_campaign(args):
         if _adapter_sha(reader_adapter) != reader_sha:
             raise RuntimeError("Reader trainer adapter hash differs from its record")
 
+        checkpoint_selection = None
+        if validation_items:
+            candidate = (o_adapter, o_sha, reader_adapter, reader_sha)
+            for name, adapters in (("validation_parent", parent),
+                                   ("validation_candidate", candidate)):
+                events.append(_evaluate_checkpoint(args, adapters, outputs[name], name))
+            checkpoint_selection = selection.decide(
+                outputs["validation_parent"], outputs["validation_candidate"],
+                validation_items, args.keep_margin, seed=0)
+            checkpoint_selection["parent_adapter_sha256"] = {"o": parent[1], "reader": parent[3]}
+            checkpoint_selection["candidate_adapter_sha256"] = {
+                "o": candidate[1], "reader": candidate[3]}
+            if checkpoint_selection["disposition"] == "rolled_back":
+                o_adapter, o_sha, reader_adapter, reader_sha = parent
+
         record = {
             "schema_version": "mlvu-bifocal-round-result-v1",
             "round": index,
@@ -514,6 +616,8 @@ def execute_campaign(args):
             "events": events,
             "complete": True,
         }
+        if checkpoint_selection:
+            record["checkpoint_selection"] = checkpoint_selection
         _write_json(outputs["record"], record)
         state.update({
             "current_o_adapter": o_adapter,
@@ -562,6 +666,11 @@ def build_parser():
     parser.add_argument("--off-menu-probability", type=float, default=0.1)
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--code-commit", default="")
+    parser.add_argument("--validation-manifest", default="")
+    parser.add_argument("--keep-margin", type=float, default=None,
+                        help="maximum tolerated validation regression as a fraction")
+    parser.add_argument("--rollout-vllm", default="", help="vLLM executable for frozen calls")
+    parser.add_argument("--rollout-gpus", default="", help="two physical GPU IDs for vLLM")
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--resume", action="store_true")
     return parser
@@ -576,6 +685,8 @@ def main(argv=None):
     args.model = os.path.abspath(args.model)
     args.o_init_adapter = os.path.abspath(args.o_init_adapter)
     args.reader_init_adapter = os.path.abspath(args.reader_init_adapter)
+    if args.validation_manifest:
+        args.validation_manifest = os.path.abspath(args.validation_manifest)
     args.o_template = (args.o_template if os.path.isabs(args.o_template)
                        else os.path.join(args.root, args.o_template))
     args.reader_template = (args.reader_template
@@ -586,6 +697,11 @@ def main(argv=None):
             raise ValueError("--resume requires --execute")
         if args.batch_size < 1 or args.min_groups < 1:
             raise ValueError("batch size and minimum groups must be positive")
+        if bool(args.validation_manifest) != (args.keep_margin is not None) or (
+                args.keep_margin is not None and not 0.0 <= args.keep_margin <= 1.0):
+            raise ValueError("provide --validation-manifest and --keep-margin in [0, 1] together")
+        if bool(args.rollout_vllm) != bool(args.rollout_gpus):
+            raise ValueError("provide --rollout-vllm and --rollout-gpus together")
         if args.execute:
             return execute_campaign(args)
         plan = plan_campaign(args)

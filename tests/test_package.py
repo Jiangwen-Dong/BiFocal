@@ -260,35 +260,57 @@ class EvaluateDefaultsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             init_adapter.adapter_record(SimpleNamespace(**{**vars(args), "role": "x"}), "b")
 
+    @staticmethod
+    def write_evaluation(directory, correct, **overrides):
+        directory.mkdir()
+        run = {"mode": "evaluate", "gate_passes": True, "benchmark": "mlvu",
+               "evaluation_split": "test", "manifest_sha256": "manifest-hash",
+               "model_sha256": "model-hash", "budget": {"calls": 20},
+               "temperature": 0.0, "off_menu_probability": 0.0,
+               "rollout_seeds": [1], "questions_per_sequence": 0,
+               "ledger": {"prompt_revision": "revision"}, **overrides}
+        (directory / "RUN.json").write_text(json.dumps(run))
+        ledger, evaluations = [], []
+        for video in range(6):
+            for question in (1, 2):
+                row_id = "v%d-q%d" % (video, question)
+                score = correct(video, question)
+                if score is None:
+                    continue
+                ledger.append({"row_id": row_id, "video_id": "v%d" % video,
+                               "question_id": "q%d" % question, "rollout_index": 0,
+                               "question_number": question, "clean": True,
+                               "terminal_type": "correct" if score else "wrong",
+                               "cost": {"calls_total": 5, "frames_selected": 100}})
+                evaluations.append({"row_id": row_id, "gold": "B", "correct": score})
+        for name, rows in (("question-ledger.jsonl", ledger), ("eval-only.jsonl", evaluations)):
+            (directory / name).write_text("".join(json.dumps(row) + "\n" for row in rows))
+
     def test_compare_pairs_runs_and_clusters_by_video(self):
         from bifocal.workflows import compare
 
-        def write(directory, correct):
-            os.makedirs(directory)
-            ledger, gold = [], []
-            for video in range(6):
-                for rollout in range(2):
-                    row_id = "v%d-r%d" % (video, rollout)
-                    ledger.append({"row_id": row_id, "video_id": "v%d" % video,
-                                   "question_id": "q", "rollout_index": rollout,
-                                   "question_number": 1, "clean": True,
-                                   "cost": {"calls_total": 5, "frames_selected": 100}})
-                    gold.append({"row_id": row_id, "correct": correct(video, rollout)})
-            for name, rows in (("question-ledger.jsonl", ledger), ("eval-only.jsonl", gold)):
-                with open(os.path.join(directory, name), "w") as handle:
-                    handle.write("\n".join(json.dumps(row) for row in rows) + "\n")
-
         with tempfile.TemporaryDirectory() as tmp:
-            write(os.path.join(tmp, "a"), lambda video, rollout: video % 2 == 0)
-            write(os.path.join(tmp, "b"), lambda video, rollout: video % 2 == 0 or video == 1)
-            result = compare.compare(os.path.join(tmp, "a"), os.path.join(tmp, "b"),
-                                     iterations=200, seed=1)
+            a, b = Path(tmp) / "a", Path(tmp) / "b"
+            self.write_evaluation(a, lambda video, q: video % 2 == 0)
+            self.write_evaluation(b, lambda video, q: video % 2 == 0 or video == 1)
+            result = compare.compare(a, b, iterations=200, seed=1)
         self.assertEqual(result["pairs"], 12)
         self.assertEqual(result["videos"], 6)
         self.assertAlmostEqual(result["delta"], 2 / 12, places=5)
         self.assertEqual(result["excluded"], {})
         self.assertLessEqual(result["interval"][0], result["delta"])
         self.assertGreaterEqual(result["interval"][1], result["delta"])
+
+    def test_compare_excludes_later_pairs_after_a_missing_question(self):
+        from bifocal.workflows import compare
+
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp) / "a", Path(tmp) / "b"
+            self.write_evaluation(a, lambda v, q: True)
+            self.write_evaluation(b, lambda v, q: None if (v, q) == (0, 1) else True)
+            result = compare.compare(a, b, iterations=20)
+        self.assertEqual(result["pairs"], 10)
+        self.assertEqual(result["excluded"], {"missing_pair": 1, "cascade": 1})
 
     def test_training_schemas_have_no_smoke_marker(self):
         for name in ("orchestrator.json", "reader.json"):
